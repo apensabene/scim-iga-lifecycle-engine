@@ -56,12 +56,23 @@ class InsecureTransportError(Exception):
     """Raised when a bearer-protected endpoint is reached over plaintext HTTP."""
 
 
+class InsufficientScopeError(Exception):
+    """Raised when the authenticated token lacks a required OAuth scope."""
+
+
 def _insecure_http_allowed() -> bool:
     # Explicit opt-in for local development only; never enable on a reachable listener.
     return os.environ.get("SCIM_ALLOW_INSECURE_HTTP", "").strip().lower() in {"1", "true", "yes"}
 
 
-def verify_bearer(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
+def _parse_token_scopes() -> set[str]:
+    raw = os.environ.get("SCIM_TOKEN_SCOPES", "").strip()
+    if not raw:
+        return set()
+    return {s.strip() for s in raw.split(",") if s.strip()}
+
+
+def verify_bearer(request: Request, authorization: Optional[str] = Header(default=None)) -> set[str]:
     # Refuse to process credentials received over plaintext HTTP. Behind a TLS terminator,
     # run uvicorn with --proxy-headers and --forwarded-allow-ips so the scheme is https.
     if request.url.scheme != "https" and not _insecure_http_allowed():
@@ -77,6 +88,15 @@ def verify_bearer(request: Request, authorization: Optional[str] = Header(defaul
         raise PermissionError("Missing Bearer token")
     if not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise PermissionError("Invalid Bearer token")
+    return _parse_token_scopes()
+
+
+def require_scope(scope: str):
+    def _check(granted_scopes: set[str] = Depends(verify_bearer)) -> set[str]:
+        if scope not in granted_scopes:
+            raise InsufficientScopeError(f"Token missing required scope: {scope}")
+        return granted_scopes
+    return Depends(_check)
 
 
 @app.exception_handler(PermissionError)
@@ -97,12 +117,21 @@ async def insecure_transport_handler(_: Request, exc: InsecureTransportError):
     )
 
 
+@app.exception_handler(InsufficientScopeError)
+async def insufficient_scope_handler(_: Request, exc: InsufficientScopeError):
+    return JSONResponse(
+        status_code=403,
+        content=scim_error_payload(403, str(exc)),
+        media_type=SCIM_CONTENT_TYPE,
+    )
+
+
 def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
 # ---------------- Discovery Endpoints ----------------
-@app.get("/scim/v2/ServiceProviderConfig", dependencies=[Depends(verify_bearer)])
+@app.get("/scim/v2/ServiceProviderConfig", dependencies=[require_scope("scim:read")])
 def service_provider_config():
     return JSONResponse(
         content={
@@ -126,7 +155,7 @@ def service_provider_config():
 
 
 # ---------------- /Users Endpoints ----------------
-@app.get("/scim/v2/Users", dependencies=[Depends(verify_bearer)])
+@app.get("/scim/v2/Users", dependencies=[require_scope("scim:read")])
 def list_users(
     request: Request,
     filter: Optional[str] = Query(default=None),
@@ -159,7 +188,7 @@ def list_users(
     )
 
 
-@app.post("/scim/v2/Users", dependencies=[Depends(verify_bearer)])
+@app.post("/scim/v2/Users", dependencies=[require_scope("scim:write")])
 def create_user(user: ScimUserCreate, request: Request):
     base = _base_url(request)
     uid = str(uuid.uuid4())
@@ -186,7 +215,7 @@ def create_user(user: ScimUserCreate, request: Request):
     return JSONResponse(status_code=201, content=format_user_resource(row, base), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.get("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
+@app.get("/scim/v2/Users/{user_id}", dependencies=[require_scope("scim:read")])
 def get_user(user_id: str, request: Request):
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -195,7 +224,7 @@ def get_user(user_id: str, request: Request):
     return JSONResponse(content=format_user_resource(row, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.put("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
+@app.put("/scim/v2/Users/{user_id}", dependencies=[require_scope("scim:write")])
 def replace_user(user_id: str, user: ScimUserCreate, request: Request):
     now = _utc_now()
     with get_conn() as conn:
@@ -213,7 +242,7 @@ def replace_user(user_id: str, user: ScimUserCreate, request: Request):
     return JSONResponse(content=format_user_resource(updated, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.patch("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
+@app.patch("/scim/v2/Users/{user_id}", dependencies=[require_scope("scim:write")])
 def patch_user(user_id: str, patch: ScimPatchRequest, request: Request):
     now = _utc_now()
     with get_conn() as conn:
@@ -248,7 +277,7 @@ def patch_user(user_id: str, patch: ScimPatchRequest, request: Request):
     return JSONResponse(content=format_user_resource(updated, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.delete("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
+@app.delete("/scim/v2/Users/{user_id}", dependencies=[require_scope("scim:write")])
 def delete_user(user_id: str):
     with get_conn() as conn:
         row = conn.execute("SELECT user_name FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -260,7 +289,7 @@ def delete_user(user_id: str):
 
 
 # ---------------- /Groups Endpoints ----------------
-@app.get("/scim/v2/Groups", dependencies=[Depends(verify_bearer)])
+@app.get("/scim/v2/Groups", dependencies=[require_scope("scim:read")])
 def list_groups(request: Request):
     base = _base_url(request)
     with get_conn() as conn:
@@ -278,7 +307,7 @@ def list_groups(request: Request):
     )
 
 
-@app.post("/scim/v2/Groups", dependencies=[Depends(verify_bearer)])
+@app.post("/scim/v2/Groups", dependencies=[require_scope("scim:write")])
 def create_group(group: ScimGroupCreate, request: Request):
     base = _base_url(request)
     gid = str(uuid.uuid4())
@@ -301,7 +330,7 @@ def create_group(group: ScimGroupCreate, request: Request):
     return JSONResponse(status_code=201, content=format_group_resource(row, base), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.patch("/scim/v2/Groups/{group_id}", dependencies=[Depends(verify_bearer)])
+@app.patch("/scim/v2/Groups/{group_id}", dependencies=[require_scope("scim:write")])
 def patch_group(group_id: str, patch: ScimPatchRequest, request: Request):
     now = _utc_now()
     with get_conn() as conn:
@@ -330,6 +359,6 @@ def patch_group(group_id: str, patch: ScimPatchRequest, request: Request):
     return JSONResponse(content=format_group_resource(updated, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.get("/governance/audit-events", dependencies=[Depends(verify_bearer)])
+@app.get("/governance/audit-events", dependencies=[require_scope("governance:audit")])
 def get_audit_events(limit: int = Query(default=50, ge=1, le=500)):
     return {"events": list_audit_events(limit)}
