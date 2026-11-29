@@ -15,6 +15,7 @@ import os
 import secrets
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from typing import Optional
 
 from fastapi import Depends, FastAPI, Header, Query, Request
@@ -43,8 +44,9 @@ SCIM_CONTENT_TYPE = "application/scim+json"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    if not os.environ.get("SCIM_BEARER_TOKEN"):
-        raise RuntimeError("SCIM_BEARER_TOKEN environment variable must be set before starting.")
+    has_scoped = any(k.startswith("SCIM_TOKEN_SCOPES_") for k in os.environ)
+    if not has_scoped and not os.environ.get("SCIM_BEARER_TOKEN"):
+        raise RuntimeError("SCIM_BEARER_TOKEN or SCIM_TOKEN_SCOPES_* environment variables must be set before starting.")
     init_db()
     yield
 
@@ -56,27 +58,76 @@ class InsecureTransportError(Exception):
     """Raised when a bearer-protected endpoint is reached over plaintext HTTP."""
 
 
+@dataclass(frozen=True)
+class CallerContext:
+    """Identity and authorization scope resolved from the bearer token."""
+    token_id: str
+    allowed_resource_types: frozenset
+
+
 def _insecure_http_allowed() -> bool:
-    # Explicit opt-in for local development only; never enable on a reachable listener.
     return os.environ.get("SCIM_ALLOW_INSECURE_HTTP", "").strip().lower() in {"1", "true", "yes"}
 
 
-def verify_bearer(request: Request, authorization: Optional[str] = Header(default=None)) -> None:
-    # Refuse to process credentials received over plaintext HTTP. Behind a TLS terminator,
-    # run uvicorn with --proxy-headers and --forwarded-allow-ips so the scheme is https.
+_ALL_RESOURCE_TYPES = frozenset({"User", "Group"})
+
+
+def _load_token_scopes() -> dict:
+    """Build {token: frozenset(resource_types)} from SCIM_TOKEN_SCOPES_* env vars.
+
+    Format — one env var per token:
+        SCIM_TOKEN_SCOPES_<label>=<token_secret>:<comma-separated resource types>
+    e.g. SCIM_TOKEN_SCOPES_OKTA="s3cret:User,Group"
+
+    When no SCIM_TOKEN_SCOPES_* vars exist, the legacy SCIM_BEARER_TOKEN is
+    accepted with full access for backward compatibility.
+    """
+    scopes: dict = {}
+    for key, raw in os.environ.items():
+        if not key.startswith("SCIM_TOKEN_SCOPES_"):
+            continue
+        raw = raw.strip()
+        if ":" not in raw:
+            continue
+        secret, types_csv = raw.split(":", 1)
+        secret = secret.strip()
+        if not secret:
+            continue
+        types = frozenset(t.strip() for t in types_csv.split(",") if t.strip())
+        if types:
+            scopes[secret] = types
+    return scopes
+
+
+def verify_bearer(request: Request, authorization: Optional[str] = Header(default=None)) -> CallerContext:
     if request.url.scheme != "https" and not _insecure_http_allowed():
         raise InsecureTransportError("HTTPS is required")
-    # Fail closed: this check must not depend on the lifespan startup guard having run.
-    expected = os.environ.get("SCIM_BEARER_TOKEN", "").strip()
-    if not expected:
-        raise PermissionError("Invalid Bearer token")
+
     if not authorization or not authorization.startswith("Bearer "):
         raise PermissionError("Missing Bearer token")
     token = authorization.split(" ", 1)[1].strip()
     if not token:
         raise PermissionError("Missing Bearer token")
+
+    scoped_tokens = _load_token_scopes()
+    if scoped_tokens:
+        for secret, resource_types in scoped_tokens.items():
+            if secrets.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
+                return CallerContext(token_id=secret[:8], allowed_resource_types=resource_types)
+        raise PermissionError("Invalid Bearer token")
+
+    expected = os.environ.get("SCIM_BEARER_TOKEN", "").strip()
+    if not expected:
+        raise PermissionError("Invalid Bearer token")
     if not secrets.compare_digest(token.encode("utf-8"), expected.encode("utf-8")):
         raise PermissionError("Invalid Bearer token")
+    return CallerContext(token_id="legacy", allowed_resource_types=_ALL_RESOURCE_TYPES)
+
+
+def authorize_resource_access(caller: CallerContext, resource_type: str) -> None:
+    """Verify the caller's token is scoped for the target resource type."""
+    if resource_type not in caller.allowed_resource_types:
+        raise PermissionError(f"Token not authorized for {resource_type} resources")
 
 
 @app.exception_handler(PermissionError)
@@ -126,13 +177,15 @@ def service_provider_config():
 
 
 # ---------------- /Users Endpoints ----------------
-@app.get("/scim/v2/Users", dependencies=[Depends(verify_bearer)])
+@app.get("/scim/v2/Users")
 def list_users(
     request: Request,
+    caller: CallerContext = Depends(verify_bearer),
     filter: Optional[str] = Query(default=None),
     startIndex: int = Query(default=1, ge=1),
     count: int = Query(default=100, ge=1, le=500),
 ):
+    authorize_resource_access(caller, "User")
     base = _base_url(request)
     with get_conn() as conn:
         if filter and "userName eq" in filter:
@@ -159,8 +212,9 @@ def list_users(
     )
 
 
-@app.post("/scim/v2/Users", dependencies=[Depends(verify_bearer)])
-def create_user(user: ScimUserCreate, request: Request):
+@app.post("/scim/v2/Users")
+def create_user(user: ScimUserCreate, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "User")
     base = _base_url(request)
     uid = str(uuid.uuid4())
     now = _utc_now()
@@ -186,8 +240,9 @@ def create_user(user: ScimUserCreate, request: Request):
     return JSONResponse(status_code=201, content=format_user_resource(row, base), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.get("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
-def get_user(user_id: str, request: Request):
+@app.get("/scim/v2/Users/{user_id}")
+def get_user(user_id: str, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "User")
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
     if not row:
@@ -195,8 +250,9 @@ def get_user(user_id: str, request: Request):
     return JSONResponse(content=format_user_resource(row, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.put("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
-def replace_user(user_id: str, user: ScimUserCreate, request: Request):
+@app.put("/scim/v2/Users/{user_id}")
+def replace_user(user_id: str, user: ScimUserCreate, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "User")
     now = _utc_now()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -213,8 +269,9 @@ def replace_user(user_id: str, user: ScimUserCreate, request: Request):
     return JSONResponse(content=format_user_resource(updated, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.patch("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
-def patch_user(user_id: str, patch: ScimPatchRequest, request: Request):
+@app.patch("/scim/v2/Users/{user_id}")
+def patch_user(user_id: str, patch: ScimPatchRequest, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "User")
     now = _utc_now()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
@@ -248,8 +305,9 @@ def patch_user(user_id: str, patch: ScimPatchRequest, request: Request):
     return JSONResponse(content=format_user_resource(updated, _base_url(request)), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.delete("/scim/v2/Users/{user_id}", dependencies=[Depends(verify_bearer)])
-def delete_user(user_id: str):
+@app.delete("/scim/v2/Users/{user_id}")
+def delete_user(user_id: str, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "User")
     with get_conn() as conn:
         row = conn.execute("SELECT user_name FROM users WHERE id = ?", (user_id,)).fetchone()
         if not row:
@@ -260,8 +318,9 @@ def delete_user(user_id: str):
 
 
 # ---------------- /Groups Endpoints ----------------
-@app.get("/scim/v2/Groups", dependencies=[Depends(verify_bearer)])
-def list_groups(request: Request):
+@app.get("/scim/v2/Groups")
+def list_groups(request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "Group")
     base = _base_url(request)
     with get_conn() as conn:
         rows = conn.execute("SELECT * FROM groups ORDER BY display_name ASC").fetchall()
@@ -278,8 +337,9 @@ def list_groups(request: Request):
     )
 
 
-@app.post("/scim/v2/Groups", dependencies=[Depends(verify_bearer)])
-def create_group(group: ScimGroupCreate, request: Request):
+@app.post("/scim/v2/Groups")
+def create_group(group: ScimGroupCreate, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "Group")
     base = _base_url(request)
     gid = str(uuid.uuid4())
     now = _utc_now()
@@ -301,8 +361,9 @@ def create_group(group: ScimGroupCreate, request: Request):
     return JSONResponse(status_code=201, content=format_group_resource(row, base), media_type=SCIM_CONTENT_TYPE)
 
 
-@app.patch("/scim/v2/Groups/{group_id}", dependencies=[Depends(verify_bearer)])
-def patch_group(group_id: str, patch: ScimPatchRequest, request: Request):
+@app.patch("/scim/v2/Groups/{group_id}")
+def patch_group(group_id: str, patch: ScimPatchRequest, request: Request, caller: CallerContext = Depends(verify_bearer)):
+    authorize_resource_access(caller, "Group")
     now = _utc_now()
     with get_conn() as conn:
         row = conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
